@@ -1,504 +1,298 @@
-"""Constrained decoder for the call_me_maybe project.
+"""Constrained decoding: the LLM writes JSON, but only the JSON we allow.
 
-Implements token-by-token constrained decoding to guarantee 100% valid JSON
-output conforming to the expected function call schema.
+At every step the model gives a score (logit) to each token of its vocabulary.
+Before picking the best one, every token that would break the expected
+structure has its score replaced by minus infinity. The model still makes all
+the meaningful decisions, but an invalid answer is simply out of its reach.
 
-All fixed strings are forced via pre-computed token sequences.
-Function selection: the model picks tokens freely until only one candidate
-function remains, then the rest of the name is forced.
+The structure comes from the schema, and the code follows its shape: there is
+one method per JSON type, and arrays and objects call value() again for what
+they contain. Punctuation and keys are not decisions, so they are written
+directly, without spending a (slow) call to the model on them.
 
-Expected output format:
-{"prompt":"<user prompt>","name":"<function name>","parameters":{...}}
+One detail matters a lot for the quality of the answers: tokens do not stop
+where JSON does. In '"path": "/home', the space, the quote and the slash are a
+single token. If we wrote ' "' ourselves and then asked for the rest, the model
+would face a cut it never saw in training, and it tends to drop the slash. This
+is why each value is generated together with the space and quote before it.
 """
 
-from enum import Enum, auto
-from typing import Optional
+import json
+import re
+from collections.abc import Callable
+from typing import Any
 
-from src.models import FunctionDefinition
+import numpy as np
+import numpy.typing as npt
+from pydantic import BaseModel, PrivateAttr
+
+from src.models import Schema
+from src.tokenizer import Tokenizer
+
+Mask = npt.NDArray[np.bool_]
+
+# What may appear between the quotes of a JSON string. Escapes must be complete
+# inside a single token, so we never have to remember a pending backslash.
+# \b and \f are legal JSON, but here they would nearly always be a regex "\b"
+# that the model forgot to escape, so it is pushed towards "\\b" instead.
+CONTENT = r'(?:[^"\\\x00-\x1f]|\\["\\/nrt])*'
+# Many tokens glue the closing quote to what follows it, such as '"}' or '",'.
+# Refusing them would hide the model's intention to stop, so they are accepted
+# as "close the string here" and only the part up to the quote is kept.
+CLOSING = r'"[\s,\]}]*'
+STRING_START = re.compile(rf' ?"{CONTENT}')
+STRING_START_AND_END = re.compile(rf'( ?"{CONTENT}){CLOSING}')
+STRING_MIDDLE = re.compile(CONTENT)
+STRING_END = re.compile(rf"({CONTENT}){CLOSING}")
+
+NUMBER_CHARS = re.compile(r" ?[-+.eE0-9]*")
+INTEGER = re.compile(r" ?-?(0|[1-9]\d*)")
+INTEGER_PREFIX = re.compile(r" ?-?(0|[1-9]\d*)?")
+# The exponent is limited to two digits to stay within the range of a float.
+NUMBER = re.compile(r" ?-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d{1,2})?")
+NUMBER_PREFIX = re.compile(
+    r" ?-?((0|[1-9]\d*)(\.\d*|(\.\d+)?[eE][+-]?\d{0,2})?)?"
+)
+NUMBER_END = re.compile(r"\s*[,\]}\n][\s,\]}]*")
+
+ARRAY_END = re.compile(r"\s*\][\s,\]}]*")
+ARRAY_NEXT = re.compile(r'\s*,[\s"{\[]*')
+# How a first item can start, for each type.
+ARRAY_FIRST = {
+    "string": STRING_START,
+    "number": re.compile(r" ?[-0-9]+"),
+    "integer": re.compile(r" ?[-0-9]+"),
+    "boolean": re.compile(r" ?(true|false)"),
+    "array": re.compile(r'\s*\[[\s"{\[\]]*'),
+    "object": re.compile(r'\s*\{[\s"}]*'),
+}
+
+# A small model sometimes falls into a loop. These limits guarantee that every
+# value ends, and since we decide how it ends, the JSON remains valid.
+MAX_NUMBER_LENGTH = 64
+MAX_ARRAY_ITEMS = 32
+MIN_STRING_TOKENS = 64
 
 
-class DecoderState(Enum):
-    """States of the JSON generation state machine."""
+class ConstrainedDecoder(BaseModel):
+    """Write a JSON document token by token under the control of a schema.
 
-    START = auto()
-
-    PROMPT_KEY_QUOTE = auto()
-    PROMPT_KEY_TOKENS = auto()
-    PROMPT_KEY_CLOSE_QUOTE = auto()
-    PROMPT_COLON = auto()
-    PROMPT_VALUE_OPEN_QUOTE = auto()
-    PROMPT_VALUE_TOKENS = auto()
-    PROMPT_VALUE_CLOSE_QUOTE = auto()
-    AFTER_PROMPT_COMMA = auto()
-
-    NAME_KEY_QUOTE = auto()
-    NAME_KEY_TOKENS = auto()
-    NAME_KEY_CLOSE_QUOTE = auto()
-    NAME_COLON = auto()
-    NAME_VALUE_OPEN_QUOTE = auto()
-    NAME_VALUE_TOKENS = auto()       # model picks until one candidate left
-    NAME_VALUE_CLOSE_QUOTE = auto()
-    AFTER_NAME_COMMA = auto()
-
-    PARAMS_KEY_QUOTE = auto()
-    PARAMS_KEY_TOKENS = auto()
-    PARAMS_KEY_CLOSE_QUOTE = auto()
-    PARAMS_COLON = auto()
-    PARAMS_OPEN_BRACE = auto()
-
-    PARAM_KEY_OPEN_QUOTE = auto()
-    PARAM_KEY_FIRST_TOKEN = auto()
-    PARAM_KEY_TOKENS = auto()
-    PARAM_KEY_CLOSE_QUOTE = auto()
-    PARAM_COLON = auto()
-    PARAM_VALUE_START = auto()
-    PARAM_NUMBER_CONTENT = auto()
-    PARAM_STRING_TOKENS = auto()
-    AFTER_PARAM = auto()
-
-    END_BRACE = auto()
-    DONE = auto()
-
-
-class ConstrainedDecoder:
-    """Generates a function call JSON using constrained decoding.
-
-    Args:
-        model: The Small_LLM_Model instance.
-        functions: List of available function definitions.
-        vocab: Dict mapping token string to token ID.
-        user_prompt: The original user request string.
+    Attributes:
+        logits: Function returning the score of every token, given the ids
+            written so far. The decoder knows nothing else about the LLM,
+            which also makes it easy to test with a fake one.
+        tokenizer: Tokenizer matching the LLM.
+        trace: Print each decision of the model.
     """
 
-    def __init__(
-        self,
-        model: object,
-        functions: list[FunctionDefinition],
-        vocab: dict[str, int],
-        user_prompt: str = "",
-    ) -> None:
-        self._model = model
-        self._functions = {f.name: f for f in functions}
-        self._vocab = vocab
-        self._id_to_token: dict[int, str] = {v: k for k, v in vocab.items()}
-        self._user_prompt = user_prompt
+    logits: Callable[[list[int]], list[float]]
+    tokenizer: Tokenizer
+    trace: bool = False
+    _context: list[int] = PrivateAttr(default_factory=list)
+    _text: str = PrivateAttr(default="")
+    _string_limit: int = PrivateAttr(default=MIN_STRING_TOKENS)
+    _tokens: dict[int, str] = PrivateAttr(default_factory=dict)
+    _masks: dict[re.Pattern[str], Mask] = PrivateAttr(default_factory=dict)
 
-        self._tok = {
-            '"': vocab['"'],
-            ':': vocab[':'],
-            '{': vocab['{'],
-            '}': vocab['}'],
-            ',': vocab[','],
+    def model_post_init(self, _context: object) -> None:
+        """Prepare a text version of the vocabulary for the patterns."""
+        # latin-1 maps each byte to exactly one character. Tokens holding half
+        # of an emoji are therefore not a problem for the regular expressions.
+        self._tokens = {
+            token_id: data.decode("latin-1")
+            for token_id, data in self.tokenizer.token_bytes.items()
         }
 
-        self._key_tokens: dict[str, list[int]] = {
-            key: self._encode(key)
-            for key in ('prompt', 'name', 'parameters')
-        }
+    @property
+    def text(self) -> str:
+        """The JSON written so far."""
+        return self._text
 
-        self._func_name_tokens: dict[str, list[int]] = {
-            fname: self._encode(fname)
-            for fname in self._functions
-        }
-
-        self._param_tokens: dict[str, dict[str, list[int]]] = {
-            fname: {
-                pname: self._encode(pname)
-                for pname in func.parameters
-            }
-            for fname, func in self._functions.items()
-        }
-
-        self._prompt_value_tokens: list[int] = (
-            self._encode(user_prompt) if user_prompt else []
-        )
-
-        # Runtime state
-        self._state = DecoderState.START
-        self._generated = ""
-        self._chosen_function: Optional[str] = None
-        self._current_param: Optional[str] = None
-        self._used_params: set[str] = set()
-        self._seq: list[int] = []
-        self._seq_pos: int = 0
-
-        # Tracks tokens chosen so far for function name disambiguation
-        self._name_tokens_so_far: list[int] = []
-
-    def _encode(self, text: str) -> list[int]:
-        """Encode text to token IDs using the model tokenizer."""
-        return self._model.encode(text)[0].tolist()
-
-    def _clean(self, token_str: str) -> str:
-        """Convert BPE space prefix to actual space."""
-        return token_str.replace('\u0120', ' ')
-
-    def _get_func_candidates(self) -> list[str]:
-        """Return function names whose token sequence matches so far."""
-        pos = len(self._name_tokens_so_far)
-        return [
-            fname for fname, seq in self._func_name_tokens.items()
-            if len(seq) >= pos and seq[:pos] == self._name_tokens_so_far
-        ]
-
-    def _get_valid_token_ids(self) -> set[int]:
-        """Return the set of token IDs valid in the current state."""
-        s = self._state
-
-        # ── Single forced structural tokens ───────────────────────────────────
-        if s == DecoderState.START:
-            return {self._tok['{']}
-
-        if s in (DecoderState.PROMPT_KEY_QUOTE,
-                 DecoderState.PROMPT_KEY_CLOSE_QUOTE,
-                 DecoderState.PROMPT_VALUE_OPEN_QUOTE,
-                 DecoderState.PROMPT_VALUE_CLOSE_QUOTE,
-                 DecoderState.NAME_KEY_QUOTE,
-                 DecoderState.NAME_KEY_CLOSE_QUOTE,
-                 DecoderState.NAME_VALUE_OPEN_QUOTE,
-                 DecoderState.NAME_VALUE_CLOSE_QUOTE,
-                 DecoderState.PARAMS_KEY_QUOTE,
-                 DecoderState.PARAMS_KEY_CLOSE_QUOTE,
-                 DecoderState.PARAM_KEY_OPEN_QUOTE,
-                 DecoderState.PARAM_KEY_CLOSE_QUOTE):
-            return {self._tok['"']}
-
-        if s in (DecoderState.PROMPT_COLON,
-                 DecoderState.NAME_COLON,
-                 DecoderState.PARAMS_COLON,
-                 DecoderState.PARAM_COLON):
-            return {self._tok[':']}
-
-        if s in (DecoderState.AFTER_PROMPT_COMMA,
-                 DecoderState.AFTER_NAME_COMMA):
-            return {self._tok[',']}
-
-        if s == DecoderState.PARAMS_OPEN_BRACE:
-            return {self._tok['{']}
-
-        if s == DecoderState.END_BRACE:
-            return {self._tok['}']}
-
-        # ── Forced sequences ──────────────────────────────────────────────────
-        if s in (DecoderState.PROMPT_KEY_TOKENS,
-                 DecoderState.NAME_KEY_TOKENS,
-                 DecoderState.PARAMS_KEY_TOKENS,
-                 DecoderState.PARAM_KEY_TOKENS,
-                 DecoderState.PROMPT_VALUE_TOKENS):
-            if self._seq_pos < len(self._seq):
-                return {self._seq[self._seq_pos]}
-            return {self._tok['"']}
-
-        # ── Function name: model picks freely until one candidate ─────────────
-        if s == DecoderState.NAME_VALUE_TOKENS:
-            if self._chosen_function is not None:
-                # Function identified — force remaining tokens
-                if self._seq_pos < len(self._seq):
-                    return {self._seq[self._seq_pos]}
-                return {self._tok['"']}
-            # Offer next token of all still-matching candidates
-            pos = len(self._name_tokens_so_far)
-            valid: set[int] = set()
-            for fname, seq in self._func_name_tokens.items():
-                if (len(seq) > pos and
-                        seq[:pos] == self._name_tokens_so_far):
-                    valid.add(seq[pos])
-            return valid
-
-        # ── Param key open: " or } if all params done ─────────────────────────
-        if s == DecoderState.PARAM_KEY_OPEN_QUOTE:
-            valid = {self._tok['"']}
-            if self._chosen_function:
-                func = self._functions[self._chosen_function]
-                if self._used_params >= set(func.parameters.keys()):
-                    valid.add(self._tok['}'])
-            return valid
-
-        # ── Param key first token ─────────────────────────────────────────────
-        if s == DecoderState.PARAM_KEY_FIRST_TOKEN:
-            valid = set()
-            if self._chosen_function:
-                func = self._functions[self._chosen_function]
-                for pname in func.parameters:
-                    if pname not in self._used_params:
-                        seq = self._param_tokens[self._chosen_function][pname]
-                        if seq:
-                            valid.add(seq[0])
-            return valid
-
-        # ── Parameter value ───────────────────────────────────────────────────
-        if s == DecoderState.PARAM_VALUE_START:
-            if not self._chosen_function or not self._current_param:
-                return set()
-            func = self._functions[self._chosen_function]
-            ptype = func.parameters[self._current_param].type
-            if ptype == 'string':
-                return {self._tok['"']}
-            if ptype == 'number':
-                valid = set()
-                for tok_str, tok_id in self._vocab.items():
-                    c = self._clean(tok_str)
-                    if c and (c[0].isdigit() or c[0] == '-'):
-                        valid.add(tok_id)
-                return valid
-            return set()
-
-        if s == DecoderState.PARAM_NUMBER_CONTENT:
-            valid = set()
-            for tok_str, tok_id in self._vocab.items():
-                c = self._clean(tok_str)
-                if c and (c[0].isdigit() or c[0] == '.'):
-                    valid.add(tok_id)
-            valid.add(self._tok[','])
-            valid.add(self._tok['}'])
-            return valid
-
-        if s == DecoderState.PARAM_STRING_TOKENS:
-            # Free text — exclude all tokens ending with " to avoid early close
-            # Only the bare " token closes the string
-            bad = {
-                tok_id for tok_id, tok_str in self._id_to_token.items()
-                if tok_str.endswith('"') and tok_str != '"'
-            }
-            return set(self._id_to_token.keys()) - bad
-
-        if s == DecoderState.AFTER_PARAM:
-            valid = {self._tok[',']}
-            if self._chosen_function:
-                func = self._functions[self._chosen_function]
-                if self._used_params >= set(func.parameters.keys()):
-                    valid.add(self._tok['}'])
-            return valid
-
-        return set()
-
-    def _reset_param(self) -> None:
-        """Reset param tracking after finishing one parameter."""
-        self._current_param = None
-        self._seq = []
-        self._seq_pos = 0
-
-    def _update_state(self, token_id: int, token_str: str) -> None:
-        """Advance the state machine and append clean token to generated."""
-        clean = self._clean(token_str)
-        self._generated += clean
-        s = self._state
-
-        if s == DecoderState.START:
-            self._state = DecoderState.PROMPT_KEY_QUOTE
-
-        elif s == DecoderState.PROMPT_KEY_QUOTE:
-            self._seq = self._key_tokens['prompt']
-            self._seq_pos = 0
-            self._state = DecoderState.PROMPT_KEY_TOKENS
-
-        elif s == DecoderState.PROMPT_KEY_TOKENS:
-            self._seq_pos += 1
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.PROMPT_KEY_CLOSE_QUOTE
-
-        elif s == DecoderState.PROMPT_KEY_CLOSE_QUOTE:
-            self._state = DecoderState.PROMPT_COLON
-
-        elif s == DecoderState.PROMPT_COLON:
-            self._state = DecoderState.PROMPT_VALUE_OPEN_QUOTE
-
-        elif s == DecoderState.PROMPT_VALUE_OPEN_QUOTE:
-            self._seq = self._prompt_value_tokens
-            self._seq_pos = 0
-            if not self._seq:
-                self._state = DecoderState.PROMPT_VALUE_CLOSE_QUOTE
-            else:
-                self._state = DecoderState.PROMPT_VALUE_TOKENS
-
-        elif s == DecoderState.PROMPT_VALUE_TOKENS:
-            self._seq_pos += 1
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.PROMPT_VALUE_CLOSE_QUOTE
-
-        elif s == DecoderState.PROMPT_VALUE_CLOSE_QUOTE:
-            self._state = DecoderState.AFTER_PROMPT_COMMA
-
-        elif s == DecoderState.AFTER_PROMPT_COMMA:
-            self._state = DecoderState.NAME_KEY_QUOTE
-
-        elif s == DecoderState.NAME_KEY_QUOTE:
-            self._seq = self._key_tokens['name']
-            self._seq_pos = 0
-            self._state = DecoderState.NAME_KEY_TOKENS
-
-        elif s == DecoderState.NAME_KEY_TOKENS:
-            self._seq_pos += 1
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.NAME_KEY_CLOSE_QUOTE
-
-        elif s == DecoderState.NAME_KEY_CLOSE_QUOTE:
-            self._state = DecoderState.NAME_COLON
-
-        elif s == DecoderState.NAME_COLON:
-            self._state = DecoderState.NAME_VALUE_OPEN_QUOTE
-
-        elif s == DecoderState.NAME_VALUE_OPEN_QUOTE:
-            # Consumed opening quote — model now picks function tokens
-            self._name_tokens_so_far = []
-            self._state = DecoderState.NAME_VALUE_TOKENS
-
-        elif s == DecoderState.NAME_VALUE_TOKENS:
-            if self._chosen_function is None:
-                self._name_tokens_so_far.append(token_id)
-                candidates = self._get_func_candidates()
-                if len(candidates) == 1:
-                    fname = candidates[0]
-                    seq = self._func_name_tokens[fname]
-                    if self._name_tokens_so_far == seq:
-                        # Full name matched — go to close quote
-                        self._chosen_function = fname
-                        self._seq = seq
-                        self._seq_pos = len(seq)
-                        self._state = DecoderState.NAME_VALUE_CLOSE_QUOTE
-                    else:
-                        # One candidate left — force remaining tokens
-                        self._chosen_function = fname
-                        self._seq = seq
-                        self._seq_pos = len(self._name_tokens_so_far)
-                elif len(candidates) == 0:
-                    # Fallback: pick first function
-                    fname = list(self._functions.keys())[0]
-                    self._chosen_function = fname
-                    self._seq = self._func_name_tokens[fname]
-                    self._seq_pos = len(self._seq)
-                    self._state = DecoderState.NAME_VALUE_CLOSE_QUOTE
-            else:
-                self._seq_pos += 1
-                if self._seq_pos >= len(self._seq):
-                    self._state = DecoderState.NAME_VALUE_CLOSE_QUOTE
-
-        elif s == DecoderState.NAME_VALUE_CLOSE_QUOTE:
-            self._state = DecoderState.AFTER_NAME_COMMA
-
-        elif s == DecoderState.AFTER_NAME_COMMA:
-            self._state = DecoderState.PARAMS_KEY_QUOTE
-
-        elif s == DecoderState.PARAMS_KEY_QUOTE:
-            self._seq = self._key_tokens['parameters']
-            self._seq_pos = 0
-            self._state = DecoderState.PARAMS_KEY_TOKENS
-
-        elif s == DecoderState.PARAMS_KEY_TOKENS:
-            self._seq_pos += 1
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.PARAMS_KEY_CLOSE_QUOTE
-
-        elif s == DecoderState.PARAMS_KEY_CLOSE_QUOTE:
-            self._state = DecoderState.PARAMS_COLON
-
-        elif s == DecoderState.PARAMS_COLON:
-            self._state = DecoderState.PARAMS_OPEN_BRACE
-
-        elif s == DecoderState.PARAMS_OPEN_BRACE:
-            self._state = DecoderState.PARAM_KEY_OPEN_QUOTE
-
-        elif s == DecoderState.PARAM_KEY_OPEN_QUOTE:
-            if clean == '}':
-                self._state = DecoderState.END_BRACE
-            else:
-                self._state = DecoderState.PARAM_KEY_FIRST_TOKEN
-
-        elif s == DecoderState.PARAM_KEY_FIRST_TOKEN:
-            if self._chosen_function:
-                for pname, seq in self._param_tokens[
-                        self._chosen_function].items():
-                    if pname not in self._used_params and seq and \
-                            seq[0] == token_id:
-                        self._current_param = pname
-                        self._seq = seq
-                        self._seq_pos = 1
-                        break
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.PARAM_KEY_CLOSE_QUOTE
-            else:
-                self._state = DecoderState.PARAM_KEY_TOKENS
-
-        elif s == DecoderState.PARAM_KEY_TOKENS:
-            self._seq_pos += 1
-            if self._seq_pos >= len(self._seq):
-                self._state = DecoderState.PARAM_KEY_CLOSE_QUOTE
-
-        elif s == DecoderState.PARAM_KEY_CLOSE_QUOTE:
-            self._state = DecoderState.PARAM_COLON
-
-        elif s == DecoderState.PARAM_COLON:
-            self._state = DecoderState.PARAM_VALUE_START
-
-        elif s == DecoderState.PARAM_VALUE_START:
-            if clean == '"':
-                self._state = DecoderState.PARAM_STRING_TOKENS
-            else:
-                self._state = DecoderState.PARAM_NUMBER_CONTENT
-
-        elif s == DecoderState.PARAM_NUMBER_CONTENT:
-            if clean == ',':
-                if self._current_param:
-                    self._used_params.add(self._current_param)
-                self._reset_param()
-                self._state = DecoderState.PARAM_KEY_OPEN_QUOTE
-            elif clean == '}':
-                if self._current_param:
-                    self._used_params.add(self._current_param)
-                self._state = DecoderState.END_BRACE
-
-        elif s == DecoderState.PARAM_STRING_TOKENS:
-            if token_id == self._tok['"']:
-                if self._current_param:
-                    self._used_params.add(self._current_param)
-                self._state = DecoderState.AFTER_PARAM
-
-        elif s == DecoderState.AFTER_PARAM:
-            if clean == ',':
-                self._reset_param()
-                self._state = DecoderState.PARAM_KEY_OPEN_QUOTE
-            elif clean == '}':
-                self._state = DecoderState.END_BRACE
-
-        elif s == DecoderState.END_BRACE:
-            self._state = DecoderState.DONE
-
-    def generate(
-        self,
-        input_ids: list[int],
-        max_new_tokens: int = 300,
-    ) -> str:
-        """Run constrained decoding and return the generated JSON string.
+    def start(self, context: str, request: str) -> None:
+        """Begin a new document.
 
         Args:
-            input_ids: Token IDs of the encoded prompt.
-            max_new_tokens: Maximum number of tokens to generate.
-
-        Returns:
-            The generated JSON string.
+            context: Everything the model reads before writing.
+            request: The user's request. No argument should be much longer
+                than it, so it is used to limit the length of the strings.
         """
-        NEG_INF = float('-inf')
-        current_ids = list(input_ids)
+        self._context = self.tokenizer.encode(context)
+        self._text = ""
+        self._string_limit = max(
+            MIN_STRING_TOKENS, 2 * len(self.tokenizer.encode(request))
+        )
 
-        for _ in range(max_new_tokens):
-            if self._state == DecoderState.DONE:
+    def write(self, text: str) -> None:
+        """Append text to the document, without asking anything."""
+        self._text += text
+
+    def _mask(self, pattern: re.Pattern[str]) -> Mask:
+        """Return which tokens fully match a pattern.
+
+        Going through 150 000 tokens is slow in Python, but the answer never
+        changes, so it is computed once per pattern and then reused.
+        """
+        if pattern not in self._masks:
+            mask = np.zeros(max(self._tokens) + 1, dtype=np.bool_)
+            for token_id, token in self._tokens.items():
+                mask[token_id] = pattern.fullmatch(token) is not None
+            self._masks[pattern] = mask
+        return self._masks[pattern]
+
+    def _pick(self, allowed: Mask, written: list[int]) -> int:
+        """Ask the model for its favourite token among the allowed ones.
+
+        Args:
+            allowed: One boolean per token of the vocabulary.
+            written: Tokens of the value being generated, which is not part of
+                the document yet.
+        """
+        # The finished part is tokenized again from its text, so the model
+        # always reads it cut in the usual way, whoever wrote each piece.
+        ids = self._context + self.tokenizer.encode(self._text) + written
+        # The model may score more ids than the vocabulary has tokens (padding
+        # and special tokens). None of them belongs in a JSON document.
+        scores = np.array(self.logits(ids))[:len(allowed)]
+        masked = np.where(allowed[:len(scores)], scores, -np.inf)
+        best = int(masked.argmax())
+        if self.trace:
+            self._show(best, int(scores.argmax()), int(allowed.sum()))
+        return best
+
+    def _show(self, best: int, wanted: int, count: int) -> None:
+        """Print one decision, and what the model wanted if it was refused."""
+        line = f"    {count:>6} allowed -> {self.tokenizer.decode([best])!r}"
+        if wanted != best:
+            line += f"  (blocked {self.tokenizer.decode([wanted])!r})"
+        print(line)
+
+    def value(self, schema: Schema, lead: str = " ") -> None:
+        """Write one value of the requested type.
+
+        Args:
+            schema: Type of the value.
+            lead: Space between the value and the text before it.
+        """
+        if schema.enum is not None:
+            options = schema.enum
+            if schema.type == "number":
+                options = [float(option) for option in options]
+            self.choose(options, lead)
+        elif schema.type == "string":
+            self.string(lead)
+        elif schema.type in ("number", "integer"):
+            self.number(lead, schema.type == "integer")
+        elif schema.type == "boolean":
+            self.choose([True, False], lead)
+        elif schema.type == "array" and schema.items is not None:
+            self.array(schema.items, lead)
+        else:
+            self.object(schema.properties, lead)
+
+    def choose(self, options: list[Any], lead: str = " ") -> Any:
+        """Let the model pick one value out of a closed list.
+
+        All the options are tokenized, and at each step only the tokens that
+        continue at least one of them are allowed. As soon as a single option
+        is left there is nothing more to ask.
+
+        The comma put after each option marks its end. Without it, "fn_add"
+        would be indistinguishable from the start of "fn_add_numbers".
+        """
+        by_text = {
+            json.dumps(option, ensure_ascii=False): option
+            for option in options
+        }
+        paths = {
+            text: self.tokenizer.encode(f"{lead}{text},") for text in by_text
+        }
+        written: list[int] = []
+        while len(paths) > 1:
+            following = {path[len(written)] for path in paths.values()}
+            if len(following) == 1:
+                token_id = following.pop()
+            else:
+                allowed = np.zeros(max(self._tokens) + 1, dtype=np.bool_)
+                allowed[list(following)] = True
+                token_id = self._pick(allowed, written)
+            written.append(token_id)
+            paths = {
+                text: path for text, path in paths.items()
+                if path[:len(written)] == written
+            }
+        text = next(iter(paths))
+        self.write(lead + text)
+        return by_text[text]
+
+    def string(self, lead: str = " ") -> None:
+        """Write a string: free text until the model closes the quote."""
+        written: list[int] = []
+        inside, end = STRING_START, STRING_START_AND_END
+        while len(written) < self._string_limit:
+            allowed = self._mask(inside) | self._mask(end)
+            token_id = self._pick(allowed, written)
+            closing = end.fullmatch(self._tokens[token_id])
+            if closing:
+                last = closing.group(1).encode("latin-1")
                 break
+            written.append(token_id)
+            inside, end = STRING_MIDDLE, STRING_END
+        else:
+            last = b""
+        data = self.tokenizer.decode_bytes(written) + last
+        text = data.decode("utf-8", errors="replace")
+        self.write(lead + text.lstrip(" ") + '"')
 
-            logits = self._model.get_logits_from_input_ids(current_ids)
-            valid_ids = self._get_valid_token_ids()
+    def number(self, lead: str = " ", integer: bool = False) -> None:
+        """Write a number, always with a decimal part unless it is an integer.
 
-            if not valid_ids:
+        A token is valid if the number, once extended with it, can still become
+        a correct one: "-", "3" and "3." are good starts, "3.1.4" is not. The
+        model may stop only when what it has written is already a number.
+        """
+        prefix = INTEGER_PREFIX if integer else NUMBER_PREFIX
+        complete = INTEGER if integer else NUMBER
+        numeric = np.flatnonzero(self._mask(NUMBER_CHARS)).tolist()
+        end = self._mask(NUMBER_END)
+        number = ""
+        written: list[int] = []
+        while len(number) < MAX_NUMBER_LENGTH:
+            allowed = np.zeros_like(end)
+            for token_id in numeric:
+                if prefix.fullmatch(number + self._tokens[token_id]):
+                    allowed[token_id] = True
+            if complete.fullmatch(number):
+                allowed |= end
+            token_id = self._pick(allowed, written)
+            if end[token_id]:
                 break
+            number += self._tokens[token_id]
+            written.append(token_id)
+        if not complete.fullmatch(number):
+            # Only possible when the length limit cut it, as in "1." or "1e".
+            number += "0"
+        elif not integer and not re.search(r"[.eE]", number):
+            number += ".0"
+        self.write(lead + number.lstrip(" "))
 
-            masked = [
-                logit if i in valid_ids else NEG_INF
-                for i, logit in enumerate(logits)
-            ]
+    def array(self, items: Schema, lead: str = " ") -> None:
+        """Write an array, asking the model after each item if it goes on."""
+        self.write(lead + "[")
+        end = self._mask(ARRAY_END)
+        for count in range(MAX_ARRAY_ITEMS):
+            go_on = ARRAY_NEXT if count else ARRAY_FIRST[items.type]
+            if end[self._pick(end | self._mask(go_on), [])]:
+                break
+            if count:
+                self.write(",")
+            self.value(items, " " if count else "")
+        self.write("]")
 
-            best_id = masked.index(max(masked))
-            token_str = self._id_to_token.get(best_id, '')
-
-            self._update_state(best_id, token_str)
-            current_ids.append(best_id)
-
-        return self._generated
+    def object(self, properties: dict[str, Schema], lead: str = " ") -> None:
+        """Write an object: the keys are imposed, only values are generated."""
+        self.write(lead + "{")
+        for position, (key, schema) in enumerate(properties.items()):
+            separator = ", " if position else ""
+            self.write(f"{separator}{json.dumps(key, ensure_ascii=False)}:")
+            self.value(schema)
+        self.write("}")
