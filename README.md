@@ -155,8 +155,8 @@ looking at part of them, so they are not a fully blind test.
 | Provided (11) | 100% | 100% | 100% | 100% |
 | All (84) | 99% | 93% | 88% | 100% |
 
-- **Speed**: the 11 provided requests take about 95 s on a laptop CPU, plus
-  15 s to load the model.
+- **Speed**: the 11 provided requests take about two minutes on a laptop CPU,
+  model loading included (107 calls to the model).
 - **Reliability**: the format does not depend on the model. A test replaces it
   with random scores and the output is still valid.
 - **Where it fails**: mostly regular expressions that need reasoning (such as
