@@ -218,5 +218,17 @@ Accuracy and speed were measured separately with the real model.
 
 ### AI usage
 
-AI was used to help with these parts of the project: decoder, tokenizer, error
-handling, tests, accuracy measurements and documentation.
+AI was used as a support tool for coding, testing and documentation. It helped
+with:
+
+- Implementing the constrained decoder, the BPE tokenizer and the handling of
+  invalid input files.
+- Finding edge cases, such as escaped quotes, negative numbers and names with a
+  common prefix, and writing the tests for them.
+- Measuring accuracy and speed with the real model.
+- Meeting the flake8 and mypy requirements.
+- Writing the documentation.
+
+Note: the overall architecture and the core logic are my own design: the steps
+from request to JSON, the data models, the blocking of invalid tokens and the
+way the function name is chosen.
