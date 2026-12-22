@@ -1,8 +1,18 @@
+# Python
 __pycache__/
-.mypy_cache/
+*.py[cod]
+*.egg-info/
+build/
 .venv/
-*.pyc
-*.pyo
+.mypy_cache/
+.pytest_cache/
+
+# Generated during the evaluation
 data/output/
-uv.lock
+
+# Never part of the submission
+*.pdf
+*.html
+*.zip
 *Zone.Identifier
+.claude/

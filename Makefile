@@ -1,33 +1,29 @@
+MYPY_FLAGS = --warn-return-any --warn-unused-ignores \
+	--ignore-missing-imports --disallow-untyped-defs --check-untyped-defs
+
 install:
 	uv sync
 
 run:
-	uv run python -m src \
-		--functions_definition data/input/functions_definition.json \
-		--input data/input/function_calling_tests.json \
-		--output data/output/function_calls.json
+	uv run python -m src $(ARGS)
 
 debug:
-	uv run python -m pdb -m src \
-		--functions_definition data/input/functions_definition.json \
-		--input data/input/function_calling_tests.json \
-		--output data/output/function_calls.json
+	uv run python -m pdb -m src $(ARGS)
 
-clean:
-	find . -type d -name __pycache__ -exec rm -rf {} +
-	find . -type d -name .mypy_cache -exec rm -rf {} +
+test:
+	uv run pytest
 
 lint:
-	flake8 .
-	mypy . \
-		--warn-return-any \
-		--warn-unused-ignores \
-		--ignore-missing-imports \
-		--disallow-untyped-defs \
-		--check-untyped-defs
+	uv run flake8 .
+	uv run mypy . $(MYPY_FLAGS)
 
 lint-strict:
-	flake8 .
-	mypy . --strict
+	uv run flake8 .
+	uv run mypy . --strict
 
-.PHONY: install run debug clean lint lint-strict
+clean:
+	find . -name .venv -prune -o -type d \( -name __pycache__ \
+		-o -name .mypy_cache -o -name .pytest_cache \) \
+		-exec rm -rf {} +
+
+.PHONY: install run debug test lint lint-strict clean
