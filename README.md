@@ -218,7 +218,5 @@ Accuracy and speed were measured separately with the real model.
 
 ### AI usage
 
-I started the project with a first version of the models, the prompt and a
-decoder based on a state machine. Claude (Anthropic) was then used extensively
-to complete it: it rewrote the decoder and wrote the tokenizer, the error
-handling, the tests and this README, and it ran the accuracy measurements.
+AI was used to help with these parts of the project: decoder, tokenizer, error
+handling, tests, accuracy measurements and documentation.
